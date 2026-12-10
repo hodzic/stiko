@@ -16,8 +16,11 @@ let actx=null, speechPrimed=false;
 export function unlockAudio(){
   if(synth&&!speechPrimed){ speechPrimed=true; try{ const u=new SpeechSynthesisUtterance(' '); u.volume=0; keep(u); synth.speak(u); }catch(e){} }
   if(!actx){ try{ actx=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){} }
-  if(actx&&actx.state==='suspended') actx.resume();
+  wake();
 }
+// The context can be suspended (page hidden) or 'interrupted' (iOS: a call, another app's audio); resume it.
+function wake(){ if(actx&&actx.state!=='running'&&actx.state!=='closed') actx.resume().catch(()=>{}); }
+document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible'){ wake(); if(synth&&synth.paused) synth.resume(); } });
 document.addEventListener('pointerdown',unlockAudio,{passive:true});
 document.addEventListener('keydown',unlockAudio);
 
@@ -28,7 +31,8 @@ function note(freq,start,dur,type,vol){
   o.connect(g); g.connect(actx.destination); o.start(t); o.stop(t+dur+0.03);
 }
 export function tone(kind){
-  if(!prefs.sound||!actx||actx.state!=='running') return;
+  if(!prefs.sound||!actx) return;
+  if(actx.state!=='running'){ wake(); return; }
   if(kind==='tick') note(700,0,0.07,'triangle',0.16);
   else if(kind==='count') note(880,0,0.14,'sine',0.22);
   else if(kind==='go'){ note(1320,0,0.28,'sine',0.24); note(1760,0.02,0.22,'sine',0.08); }
@@ -84,21 +88,39 @@ export function testVoice(text){
 }
 
 // Read-aloud: queue of {text, step}; onStep fires as each part starts, onEnd when finished or stopped.
-let reading=false, readToken=0, readEnd=null;
+// Browsers sometimes drop an utterance or never fire its end event (cancel followed by speak, the page hidden,
+// an audio interruption). A watchdog ends the reading then; otherwise `reading` would stay on and silence every
+// later cue, and the player, waiting for the intro to finish, would never start the countdown.
+let reading=false, readToken=0, readEnd=null, watch=0;
 export const isReading=()=>reading;
 export function readParts(parts,onStep,onEnd){
-  if(!synth) return;
-  if(synth.speaking||synth.pending) synth.cancel();
+  if(!synth||!parts.length) return;
+  const busy=synth.speaking||synth.pending;
+  if(busy) synth.cancel();
   if(synth.paused) synth.resume();
   const tok=++readToken; reading=true; readEnd=onEnd;
-  parts.forEach((p,i)=>{
+  let seen=Date.now(), idle=0, limit=0;
+  const alive=()=>{ seen=Date.now(); };
+  const us=parts.map((p,i)=>{
     const u=keep(utter(p.text));
-    u.onstart=()=>{ if(tok===readToken) onStep(p.step); };
-    if(i===parts.length-1) u.onend=u.onerror=()=>{ if(tok===readToken) stopReading(); };
-    synth.speak(u);
+    limit=Math.max(limit,p.text.length);
+    u.onstart=()=>{ alive(); if(tok===readToken) onStep(p.step); };
+    u.onend=u.onerror=()=>{ alive(); if(i===parts.length-1&&tok===readToken) stopReading(); };
+    return u;
   });
+  const go=()=>{ if(tok===readToken){ alive(); us.forEach(u=>synth.speak(u)); } };
+  if(busy) setTimeout(go,60); else go();  // speak right after cancel can be dropped
+  // Longest part at a slow pace (~6 characters a second) plus slack: no event for that long means it stalled.
+  const stall=(8+limit/6/Math.min(1,prefs.rate))*1000;
+  clearInterval(watch);
+  watch=setInterval(()=>{
+    if(tok!==readToken){ clearInterval(watch); return; }
+    idle=synth.speaking||synth.pending?0:idle+1;
+    if(idle>=3||Date.now()-seen>stall) stopReading();
+  },700);
 }
 export function stopReading(){
+  clearInterval(watch);
   if(!reading) return;
   readToken++; reading=false; if(synth) synth.cancel();
   const cb=readEnd; readEnd=null; if(cb) cb();
